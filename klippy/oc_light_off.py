@@ -8,6 +8,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
+import math
 
 SWITCH = 'auto_light'
 SAVED_KEY = 'oc_' + SWITCH
@@ -71,6 +72,12 @@ class OCLightOff:
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object('gcode')
         self.led = config.get('led', 'chamber_led')
+        self.off_delay = config.getfloat('off_delay', 0., minval=0.)
+        if not math.isfinite(self.off_delay):
+            raise config.error('off_delay must be a finite number of seconds')
+        self.reactor = self.printer.get_reactor()
+        self.off_timer = None
+        self.print_generation = 0
         self.switch = OnOffSwitch(
             self.printer, self.gcode, SWITCH, SAVED_KEY,
             config.getboolean(SWITCH + '_default', True))
@@ -96,6 +103,9 @@ class OCLightOff:
         if self.paused:  # a resume
             self.paused = False
         elif not self.active:
+            self.print_generation += 1
+            if self.off_timer is not None:
+                self.reactor.update_timer(self.off_timer, self.reactor.NEVER)
             self.active = True
             self._queue_light(True, 'Print started')
 
@@ -108,7 +118,24 @@ class OCLightOff:
         if self.active:
             self.active = self.paused = False
             if light_off:
-                self._queue_light(False, 'Print complete')
+                self._schedule_off()
+
+    def _schedule_off(self):
+        if not self.switch.enabled:
+            return
+        if not self.off_delay:
+            self._queue_light(False, 'Print complete')
+            return
+        deadline = self.reactor.monotonic() + self.off_delay
+        if self.off_timer is None:
+            self.off_timer = self.reactor.register_timer(self._finish_delay,
+                                                         deadline)
+        else:
+            self.reactor.update_timer(self.off_timer, deadline)
+
+    def _finish_delay(self, eventtime):
+        self._queue_light(False, 'Print complete')
+        return self.reactor.NEVER
 
     def _queue_light(self, on, reason):
         if not self.switch.enabled:
@@ -123,11 +150,17 @@ class OCLightOff:
             # A command holds the lock and may be the one sending this event,
             # or waiting on the print: SET_LED now could wait for it forever.
             # Run it once the lock is free.
-            self.printer.get_reactor().register_callback(
-                lambda eventtime: self._set_light(on, reason))
+            generation = self.print_generation
+
+            def after_unlock(eventtime):
+                if generation == self.print_generation:
+                    self._set_light(on, reason)
+
+            self.reactor.register_callback(after_unlock)
 
     def _set_light(self, on, reason):
-        if self.printer.is_shutdown():
+        if (self.printer.is_shutdown() or not self.switch.enabled
+                or (not on and self.active)):
             return
         word = 'on' if on else 'off'
         try:
