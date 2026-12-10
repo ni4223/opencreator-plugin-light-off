@@ -17,6 +17,20 @@ restarts and plugin updates.
 To group the two macros with the other switches, put them in the "On / Off"
 category under Fluidd's Settings > Macros.
 
+## Keep the light on for a photo
+
+Set `off_delay` in the existing `[oc_light_off]` section of the plugin's
+Klipper configuration and restart Klipper. A value of 30 leaves the light
+on for 30 seconds after a successful print.
+
+```ini
+[oc_light_off]
+off_delay: 30
+```
+
+The default is zero seconds. A new print cancels the pending switch-off.
+Cancelled and failed prints still leave the light on.
+
 ## How it works
 
 It listens for Kalico's print events (OpenCreator runs Kalico), so it does
@@ -25,7 +39,7 @@ nothing between prints. While the switch is on:
 | Event | Light |
 | --- | --- |
 | `print_stats:start_printing` (not a resume) | on |
-| `print_stats:complete_printing` | off |
+| `print_stats:complete_printing` | off after `off_delay` seconds |
 | `print_stats:cancelled_printing`, `error_printing`, or `reset` during a print (`SDCARD_RESET_FILE`) | stays as it is |
 
 On: `SET_LED LED=chamber_led RED=1 GREEN=1 BLUE=1 WHITE=1`.

@@ -2,6 +2,7 @@ import importlib.util
 import json
 import pathlib
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -32,10 +33,30 @@ class FakeGCmd:
 
 class FakeReactor:
     NOW = 0.
+    NEVER = float("inf")
 
     def __init__(self):
         self.callbacks = []
-        self.register_timer = mock.Mock()
+        self.timers = []
+        self.time = 0.
+        self.register_timer = mock.Mock(side_effect=self._register_timer)
+
+    def _register_timer(self, callback, waketime):
+        timer = SimpleNamespace(callback=callback, waketime=waketime)
+        self.timers.append(timer)
+        return timer
+
+    def update_timer(self, timer, waketime):
+        timer.waketime = waketime
+
+    def monotonic(self):
+        return self.time
+
+    def advance(self, seconds):
+        self.time += seconds
+        for timer in self.timers:
+            if timer.waketime <= self.time:
+                timer.waketime = timer.callback(self.time)
 
     def register_callback(self, callback, waketime=NOW):
         self.callbacks.append(callback)
@@ -43,7 +64,7 @@ class FakeReactor:
     def run_callbacks(self):
         callbacks, self.callbacks = self.callbacks, []
         for callback in callbacks:
-            callback(0.)
+            callback(self.time)
 
 
 class FakePrinter:
@@ -74,7 +95,7 @@ class FakePrinter:
 
 
 class AutoLightTest(unittest.TestCase):
-    def make(self, saved=None, default=None):
+    def make(self, saved=None, default=None, off_delay=0.):
         self.gcode = mock.Mock()
         self.lock = mock.Mock()
         self.lock.test.return_value = False
@@ -87,6 +108,8 @@ class AutoLightTest(unittest.TestCase):
         config = mock.Mock()
         config.get_printer.return_value = self.printer
         config.get.side_effect = lambda key, default=None: default
+        config.getfloat.return_value = off_delay
+        config.error.side_effect = lambda message: ValueError(message)
         config.getboolean.side_effect = lambda key, d=None: (
             default if key == "auto_light_default" and default is not None
             else d)
@@ -113,6 +136,55 @@ class AutoLightTest(unittest.TestCase):
     def test_no_polling(self):
         self.make(saved=ON)
         self.printer.reactor.register_timer.assert_not_called()
+
+    def test_success_waits_for_configured_delay(self):
+        self.make(saved=ON, off_delay=30.)
+        self.events("start", "complete")
+        self.assertEqual(self.scripts(), [LIGHT_ON])
+        self.printer.reactor.advance(29.)
+        self.assertEqual(self.scripts(), [LIGHT_ON])
+        self.printer.reactor.advance(1.)
+        self.printer.reactor.advance(30.)
+        self.assertEqual(self.scripts(), [LIGHT_ON, LIGHT_OFF])
+
+    def test_new_print_supersedes_previous_delay(self):
+        self.make(saved=ON, off_delay=30.)
+        self.events("start", "complete")
+        self.printer.reactor.advance(15.)
+        self.events("start", "complete")
+        self.printer.reactor.advance(15.)
+        self.assertEqual(self.scripts(), [LIGHT_ON, LIGHT_ON])
+        self.printer.reactor.advance(15.)
+        self.assertEqual(self.scripts(), [LIGHT_ON, LIGHT_ON, LIGHT_OFF])
+        self.printer.reactor.register_timer.assert_called_once()
+
+    def test_new_print_skips_off_already_waiting_on_the_gcode_lock(self):
+        self.make(saved=ON, off_delay=30.)
+        self.events("start", "complete")
+        self.lock.test.return_value = True
+        self.printer.reactor.advance(30.)
+        self.lock.test.return_value = False
+        self.events("start", "complete")
+        self.assertEqual(self.scripts(), [LIGHT_ON, LIGHT_ON])
+        self.printer.reactor.advance(30.)
+        self.assertEqual(self.scripts(), [LIGHT_ON, LIGHT_ON, LIGHT_OFF])
+
+    def test_disable_switch_while_waiting(self):
+        self.make(saved=ON, off_delay=30.)
+        self.events("start", "complete")
+        self.switch.cmd_set(FakeGCmd(VALUE=0))
+        self.printer.reactor.advance(30.)
+        self.assertEqual(self.scripts(), [LIGHT_ON])
+
+    def test_cancelled_print_does_not_schedule_a_delayed_change(self):
+        self.make(saved=ON, off_delay=30.)
+        self.events("start", "cancel", "complete")
+        self.printer.reactor.register_timer.assert_not_called()
+        self.assertEqual(self.scripts(), [LIGHT_ON])
+
+    def test_nonfinite_delay_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "finite number"):
+            self.make(off_delay=float("nan"))
 
     def test_light_on_before_print_start_takes_the_lock(self):
         # start_printing comes just before print start (homing, heating) runs
